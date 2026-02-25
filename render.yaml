@@ -1,0 +1,47 @@
+# Render.com Infrastructure as Code
+# https://docs.render.com/infrastructure-as-code
+#
+# Only the backend API runs on Render.
+# The Nuxt 3 frontend is deployed on Netlify (see Bottarot-Nuxt/netlify.toml).
+#
+# Deploy: Push this file to the repo root. Render auto-detects it.
+# Secrets (sync: false) must be configured manually in the Render dashboard.
+
+services:
+  # ─── Backend API ───────────────────────────────────────────
+  - type: web
+    name: bottarot-api
+    runtime: node
+    region: oregon
+    plan: starter
+    buildCommand: npm ci --only=production
+    startCommand: node server.js
+    healthCheckPath: /api/subscription-plans
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: FRONTEND_URL
+        sync: false  # https://freetarot.fun
+      - key: SHARE_URL
+        sync: false  # https://freetarot.fun/shared
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: PAYPAL_CLIENT_ID
+        sync: false
+      - key: PAYPAL_CLIENT_SECRET
+        sync: false
+      - key: PAYPAL_MODE
+        value: live
+      - key: ELEVENLABS_API_KEY
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: FACEBOOK_APP_SECRET
+        sync: false
