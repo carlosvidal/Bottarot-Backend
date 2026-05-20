@@ -1,5 +1,6 @@
 import { betterAuth } from 'better-auth';
 import { bearer } from 'better-auth/plugins';
+import { expo } from '@better-auth/expo';
 import postgres from 'postgres';
 import crypto from 'crypto';
 
@@ -40,5 +41,5 @@ export const auth = betterAuth({
       sameSite: 'lax',
     },
   },
-  plugins: [bearer()],
+  plugins: [bearer(), expo()],
 });

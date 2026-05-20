@@ -25,6 +25,7 @@ import {
   payments as paymentQueries,
   permissions as permissionQueries,
   plans as planQueries,
+  profiles as profileQueries,
   referrals as referralQueries,
   shares as shareQueries,
 } from "./db/queries/index.js";
@@ -734,6 +735,165 @@ ${historyForInterpreter}
     }
 });
 
+
+// =======================================
+// USER PROFILE ENDPOINTS (auth-gated)
+// =======================================
+
+app.get("/api/user/profile", requireAuth, async (req, res) => {
+  try {
+    const profile = await profileQueries.getProfileByUserId(req.user.id);
+    if (!profile) return res.status(404).json({ error: 'Profile not found' });
+    res.json(profile);
+  } catch (err) {
+    console.error('[Profile] get error:', err);
+    res.status(500).json({ error: 'Error obteniendo perfil' });
+  }
+});
+
+app.post("/api/user/profile", requireAuth, async (req, res) => {
+  const { name, gender, date_of_birth, timezone, language } = req.body ?? {};
+  if (!name) return res.status(400).json({ error: 'name es requerido' });
+  try {
+    const existing = await profileQueries.getProfileByUserId(req.user.id);
+    if (existing) {
+      return res.status(409).json({ error: 'Profile already exists', profile: existing });
+    }
+    const profile = await profileQueries.insertProfile({
+      userId: req.user.id,
+      email: req.user.email,
+      name,
+      gender: gender ?? null,
+      dateOfBirth: date_of_birth ?? null,
+      timezone: timezone ?? 'America/Lima',
+      language: language ?? 'es',
+    });
+    res.json(profile);
+  } catch (err) {
+    console.error('[Profile] create error:', err);
+    res.status(500).json({ error: 'Error creando perfil' });
+  }
+});
+
+app.patch("/api/user/profile", requireAuth, async (req, res) => {
+  try {
+    const profile = await profileQueries.updateProfile(req.user.id, {
+      name: req.body?.name,
+      gender: req.body?.gender,
+      dateOfBirth: req.body?.date_of_birth,
+      timezone: req.body?.timezone,
+      language: req.body?.language,
+    });
+    if (!profile) return res.status(404).json({ error: 'Profile not found' });
+    res.json(profile);
+  } catch (err) {
+    console.error('[Profile] update error:', err);
+    res.status(500).json({ error: 'Error actualizando perfil' });
+  }
+});
+
+// =======================================
+// CHAT CRUD ENDPOINTS (auth-gated)
+// =======================================
+
+app.get("/api/chats", requireAuth, async (req, res) => {
+  try {
+    const rows = await chatQueries.listForUser(req.user.id);
+    res.json({ chats: rows });
+  } catch (err) {
+    console.error('[Chats] list error:', err);
+    res.status(500).json({ error: 'No se pudo obtener la lista de chats' });
+  }
+});
+
+app.delete("/api/chats/:chatId", requireAuth, async (req, res) => {
+  try {
+    await chatQueries.deleteChat(req.params.chatId, req.user.id);
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[Chats] delete error:', err);
+    res.status(500).json({ error: 'No se pudo borrar el chat' });
+  }
+});
+
+app.patch("/api/chats/:chatId", requireAuth, async (req, res) => {
+  const { title } = req.body ?? {};
+  if (!title || !title.trim()) {
+    return res.status(400).json({ error: 'title es requerido' });
+  }
+  try {
+    await chatQueries.updateTitle(req.params.chatId, req.user.id, title.trim());
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[Chats] rename error:', err);
+    res.status(500).json({ error: 'No se pudo renombrar el chat' });
+  }
+});
+
+app.post("/api/chats/:chatId/favorite", requireAuth, async (req, res) => {
+  try {
+    await chatQueries.toggleFavorite(req.params.chatId, req.user.id);
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[Chats] toggle favorite error:', err);
+    res.status(500).json({ error: 'No se pudo marcar como favorito' });
+  }
+});
+
+app.post("/api/chats", requireAuth, async (req, res) => {
+  const { chatId, title } = req.body ?? {};
+  if (!chatId) return res.status(400).json({ error: 'chatId es requerido' });
+  try {
+    await chatQueries.createForUser(chatId, req.user.id, title || 'Nueva lectura');
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[Chats] create error:', err);
+    res.status(500).json({ error: 'No se pudo crear el chat' });
+  }
+});
+
+app.get("/api/chats/:chatId/exists", requireAuth, async (req, res) => {
+  try {
+    const chat = await chatQueries.getChatOwnedBy(req.params.chatId, req.user.id);
+    res.json({ exists: !!chat });
+  } catch (err) {
+    res.status(500).json({ error: 'Error verificando chat' });
+  }
+});
+
+app.get("/api/chats/:chatId/messages", requireAuth, async (req, res) => {
+  try {
+    const chat = await chatQueries.getChatOwnedBy(req.params.chatId, req.user.id);
+    if (!chat) return res.status(404).json({ error: 'Chat no encontrado o no autorizado' });
+    const messages = await messageQueries.getChatHistory(req.params.chatId);
+    res.json({ messages });
+  } catch (err) {
+    console.error('[Chats] history error:', err);
+    res.status(500).json({ error: 'Error obteniendo historial' });
+  }
+});
+
+app.post("/api/chats/:chatId/messages", requireAuth, async (req, res) => {
+  const { role, content, cards = null } = req.body ?? {};
+  if (!role || !content) {
+    return res.status(400).json({ error: 'role y content son requeridos' });
+  }
+  try {
+    const chat = await chatQueries.getChatOwnedBy(req.params.chatId, req.user.id);
+    if (!chat) return res.status(404).json({ error: 'Chat no encontrado o no autorizado' });
+    await messageQueries.saveMessage({
+      chatId: req.params.chatId,
+      userId: req.user.id,
+      role,
+      content,
+      cards,
+    });
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[Chats] save message error:', err);
+    res.status(500).json({ error: 'Error guardando el mensaje' });
+  }
+});
 
 // =======================================
 // CHAT TRANSFER & SECTION REVEAL ENDPOINTS

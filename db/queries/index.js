@@ -5,5 +5,6 @@ export * as messages from './messages.js';
 export * as payments from './payments.js';
 export * as permissions from './permissions.js';
 export * as plans from './plans.js';
+export * as profiles from './profiles.js';
 export * as referrals from './referrals.js';
 export * as shares from './shares.js';

@@ -1,5 +1,29 @@
 import sql from '../client.js';
 
+export async function listForUser(userId) {
+  return await sql`SELECT * FROM get_chat_list(${userId}::uuid)`;
+}
+
+export async function deleteChat(chatId, userId) {
+  await sql`SELECT delete_chat(${chatId}::uuid, ${userId}::uuid)`;
+}
+
+export async function updateTitle(chatId, userId, newTitle) {
+  await sql`SELECT update_chat_title(${chatId}::uuid, ${userId}::uuid, ${newTitle})`;
+}
+
+export async function toggleFavorite(chatId, userId) {
+  await sql`SELECT toggle_chat_favorite(${chatId}::uuid, ${userId}::uuid)`;
+}
+
+export async function createForUser(chatId, userId, title) {
+  await sql`
+    INSERT INTO chats (id, user_id, title)
+    VALUES (${chatId}, ${userId}, ${title})
+    ON CONFLICT (id) DO NOTHING
+  `;
+}
+
 export async function getChatById(chatId) {
   const [row] = await sql`SELECT id, user_id, title FROM chats WHERE id = ${chatId} LIMIT 1`;
   return row ?? null;
