@@ -75,8 +75,9 @@ app.set('trust proxy', 1);
 app.use(helmetConfig);
 app.use(cors(corsConfig()));
 
-// Better Auth handles its own body parsing — mount BEFORE express.json
-app.all('/api/auth/*', toNodeHandler(auth));
+// Better Auth handles its own body parsing — mount BEFORE express.json.
+// Express 5 / path-to-regexp 8 requires named wildcards (/api/auth/*splat).
+app.all('/api/auth/*splat', toNodeHandler(auth));
 
 app.use(express.json({ limit: '10mb' })); // Limit payload size
 
