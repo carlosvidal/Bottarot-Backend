@@ -185,7 +185,7 @@ async function main() {
     { name: 'automation_trends' },
     { name: 'automation_runs' },
     { name: 'automation_posts' },
-    { name: 'automation_config', conflictCol: 'key' },
+    // automation_config is seeded by bootstrap.sql; skip here (jsonb cast issues).
   ];
 
   for (const t of tables) {
