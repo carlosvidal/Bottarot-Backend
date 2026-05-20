@@ -1,10 +1,12 @@
 import { betterAuth } from 'better-auth';
 import { bearer } from 'better-auth/plugins';
 import { expo } from '@better-auth/expo';
-import postgres from 'postgres';
+import pg from 'pg';
 import crypto from 'crypto';
 
-const sql = postgres(process.env.DATABASE_URL, { max: 5 });
+// Better Auth expects a node-postgres Pool (it uses a Kysely adapter under
+// the hood). The rest of the app uses postgres-js for its own queries.
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
 
 const socialProviders = {};
 if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
@@ -26,7 +28,7 @@ const trustedOrigins = (process.env.AUTH_TRUSTED_ORIGINS ?? '')
   .filter(Boolean);
 
 export const auth = betterAuth({
-  database: sql,
+  database: pool,
   secret: process.env.BETTER_AUTH_SECRET,
   baseURL: process.env.BETTER_AUTH_URL ?? 'http://localhost:3000',
   trustedOrigins,
