@@ -6,14 +6,28 @@ import cors from "cors";
 import crypto from "crypto";
 import fetch from "node-fetch";
 import { OpenAI } from "openai";
-import { createClient } from "@supabase/supabase-js";
 import { nanoid } from "nanoid";
 import { tarotDeck } from "./data/tarotDeck.js";
 import { parseInterpretationSections, filterSectionsForPaywall } from "./utils/sectionParser.js";
-import { generateSharePreview, uploadToStorage } from "./utils/imageGenerator.js";
+import { generateSharePreview, uploadShareToR2 } from "./utils/imageGenerator.js";
 import paypalClient from "./paypal-config.js";
 import pkg from "@paypal/paypal-server-sdk";
 const { OrdersController } = pkg;
+
+import { toNodeHandler } from "better-auth/node";
+import { auth } from "./auth.js";
+import { requireAuth } from "./middleware/requireAuth.js";
+import {
+  admin as adminQueries,
+  chats as chatQueries,
+  memory as memoryQueries,
+  messages as messageQueries,
+  payments as paymentQueries,
+  permissions as permissionQueries,
+  plans as planQueries,
+  referrals as referralQueries,
+  shares as shareQueries,
+} from "./db/queries/index.js";
 
 // Security middleware
 import {
@@ -27,9 +41,6 @@ import {
   notFoundHandler
 } from './security.js';
 
-const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_KEY;
-const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
 // In-memory cache for anonymous user interpretations (full unfiltered content)
 // Key: chatId, Value: { messages: [...], timestamp }
@@ -62,6 +73,10 @@ app.set('trust proxy', 1);
 // Apply security middleware
 app.use(helmetConfig);
 app.use(cors(corsConfig()));
+
+// Better Auth handles its own body parsing — mount BEFORE express.json
+app.all('/api/auth/*', toNodeHandler(auth));
+
 app.use(express.json({ limit: '10mb' })); // Limit payload size
 
 // Apply general rate limiting to all API routes
@@ -290,15 +305,15 @@ const extractAndSaveMemory = async (userId, chatId, question, interpretation) =>
             console.log(`[${chatId}] 💾 Guardando ${extraction.entries.length} entradas de memoria...`);
 
             for (const entry of extraction.entries) {
-                await supabase.rpc('save_memory_entry', {
-                    p_user_id: userId,
-                    p_category: entry.category,
-                    p_key: entry.key,
-                    p_value: entry.value,
-                    p_confidence: entry.confidence || 1.0,
-                    p_layer: entry.layer || 'emotional',
-                    p_source_chat_id: chatId,
-                    p_ttl_days: entry.ttl_days ?? (entry.layer === 'emotional' ? 30 : null)
+                await memoryQueries.saveMemoryEntry({
+                    userId,
+                    category: entry.category,
+                    key: entry.key,
+                    value: entry.value,
+                    confidence: entry.confidence || 1.0,
+                    layer: entry.layer || 'emotional',
+                    sourceChatId: chatId,
+                    ttlDays: entry.ttl_days ?? (entry.layer === 'emotional' ? 30 : null),
                 });
             }
 
@@ -355,11 +370,8 @@ app.post("/api/chat/message", chatLimiter, async (req, res) => {
     // Get user permissions if authenticated
     if (!isAnonymous) {
         try {
-            const { data: permissions, error } = await supabase.rpc(
-                'get_user_reading_permissions',
-                { p_user_id: userId }
-            );
-            if (!error && permissions) {
+            const permissions = await permissionQueries.getUserReadingPermissions(userId);
+            if (permissions) {
                 userPermissions = permissions;
                 futureHidden = !permissions.can_see_future && !permissions.is_premium;
             }
@@ -505,11 +517,8 @@ ${history.map(msg => `${msg.role === 'user' ? 'Consultante' : 'Oráculo'}: ${msg
             let memoryContext = null;
             if (!isAnonymous) {
                 try {
-                    const { data: memData, error: memError } = await supabase.rpc(
-                        'get_user_memory_context',
-                        { p_user_id: userId }
-                    );
-                    if (!memError && memData) {
+                    const memData = await memoryQueries.getUserMemoryContext(userId);
+                    if (memData) {
                         memoryContext = memData;
                         console.log(`[${chatId}] 🧠 Contexto de memoria cargado.`);
                     }
@@ -557,11 +566,8 @@ app.post("/api/chat/interpret", chatLimiter, async (req, res) => {
     let futureHidden = isAnonymous;
     if (!isAnonymous) {
         try {
-            const { data: permissions, error } = await supabase.rpc(
-                'get_user_reading_permissions',
-                { p_user_id: userId }
-            );
-            if (!error && permissions) {
+            const permissions = await permissionQueries.getUserReadingPermissions(userId);
+            if (permissions) {
                 futureHidden = !permissions.can_see_future && !permissions.is_premium;
             }
         } catch (permErr) {
@@ -756,68 +762,26 @@ app.post("/api/chat/transfer", async (req, res) => {
         }
 
         // Check if chat already exists in DB
-        const { data: existingChat } = await supabase
-            .from('chats')
-            .select('id')
-            .eq('id', chatId)
-            .maybeSingle();
+        const existing = await chatQueries.chatExists(chatId);
 
-        if (existingChat) {
-            // Chat exists — update ownership
-            const { error: chatUpdateErr } = await supabase
-                .from('chats')
-                .update({ user_id: newUserId })
-                .eq('id', chatId);
-
-            if (chatUpdateErr) {
-                console.error(`[Transfer] Error updating chat ownership:`, chatUpdateErr);
+        if (existing) {
+            try {
+                await chatQueries.reassignChatOwnership(chatId, newUserId);
+                console.log(`[Transfer] Updated existing chat ownership to ${newUserId}`);
+            } catch (reErr) {
+                console.error(`[Transfer] Error updating chat ownership:`, reErr);
             }
-
-            const { error: msgUpdateErr } = await supabase
-                .from('messages')
-                .update({ user_id: newUserId })
-                .eq('chat_id', chatId);
-
-            if (msgUpdateErr) {
-                console.error(`[Transfer] Error updating message ownership:`, msgUpdateErr);
-            }
-
-            console.log(`[Transfer] Updated existing chat ownership to ${newUserId}`);
         } else if (messagesToSave && messagesToSave.length > 0) {
             // Chat doesn't exist — create it with provided messages
             const title = messagesToSave.find(m => m.role === 'user')?.content?.substring(0, 50) || 'Chat transferido';
 
-            const { error: chatInsertError } = await supabase
-                .from('chats')
-                .insert({ id: chatId, user_id: newUserId, title });
-
-            if (chatInsertError) {
-                console.error(`[Transfer] Error creating chat:`, chatInsertError);
-                return res.status(500).json({ error: "Error al crear el chat", details: chatInsertError.message });
+            try {
+                const savedCount = await chatQueries.createChatWithMessages(chatId, newUserId, title, messagesToSave);
+                console.log(`[Transfer] Created new chat with ${savedCount}/${messagesToSave.length} messages for user ${newUserId}`);
+            } catch (insertErr) {
+                console.error(`[Transfer] Error creating chat:`, insertErr);
+                return res.status(500).json({ error: "Error al crear el chat", details: insertErr.message });
             }
-
-            // Insert messages in order using direct table insert (service key bypasses RLS)
-            // Note: save_message RPC uses auth.uid() which is null with service key
-            let savedCount = 0;
-            for (const msg of messagesToSave) {
-                const { error: insertError } = await supabase
-                    .from('messages')
-                    .insert({
-                        chat_id: chatId,
-                        user_id: newUserId,
-                        role: msg.role,
-                        content: msg.content,
-                        cards: msg.cards || null
-                    });
-
-                if (insertError) {
-                    console.error(`[Transfer] Error inserting message:`, insertError);
-                } else {
-                    savedCount++;
-                }
-            }
-
-            console.log(`[Transfer] Created new chat with ${savedCount}/${messagesToSave.length} messages for user ${newUserId}`);
         } else {
             return res.status(404).json({ error: "Chat no encontrado y no se proporcionaron mensajes" });
         }
@@ -842,12 +806,10 @@ app.get("/api/chat/message/:chatId/:messageId/full-sections", async (req, res) =
         console.log(`[FullSections] Fetching for chat=${chatId}, message=${messageId}, user=${userId}`);
 
         // Verify user can see future
-        const { data: permissions, error: permError } = await supabase.rpc(
-            'get_user_reading_permissions',
-            { p_user_id: userId }
-        );
-
-        if (permError) {
+        let permissions;
+        try {
+            permissions = await permissionQueries.getUserReadingPermissions(userId);
+        } catch (permError) {
             console.error(`[FullSections] Permission check error:`, permError);
             return res.status(500).json({ error: "Error verificando permisos" });
         }
@@ -858,15 +820,9 @@ app.get("/api/chat/message/:chatId/:messageId/full-sections", async (req, res) =
         }
 
         // Fetch the message
-        const { data: message, error: msgError } = await supabase
-            .from('messages')
-            .select('content, user_id')
-            .eq('id', messageId)
-            .eq('chat_id', chatId)
-            .maybeSingle();
-
-        if (msgError || !message) {
-            console.error(`[FullSections] Message not found:`, msgError);
+        const message = await messageQueries.getMessage(messageId, chatId);
+        if (!message) {
+            console.error(`[FullSections] Message not found for ${messageId}/${chatId}`);
             return res.status(404).json({ error: "Mensaje no encontrado" });
         }
 
@@ -1017,14 +973,7 @@ app.post("/api/tts", async (req, res) => {
 // Get subscription plans
 app.get("/api/subscription-plans", async (req, res) => {
   try {
-    const { data: plans, error } = await supabase
-      .from('subscription_plans')
-      .select('*')
-      .eq('is_active', true)
-      .order('display_order', { ascending: true });
-
-    if (error) throw error;
-
+    const plans = await planQueries.getActivePlans();
     res.json({ plans });
   } catch (err) {
     console.error("Error fetching subscription plans:", err);
@@ -1039,13 +988,7 @@ app.get("/api/subscription-plans/available/:userId", async (req, res) => {
     console.log(`[Plans] Fetching available plans for user: ${userId}`);
 
     // Get all active plans
-    const { data: plans, error: plansError } = await supabase
-      .from('subscription_plans')
-      .select('*')
-      .eq('is_active', true)
-      .order('display_order', { ascending: true });
-
-    if (plansError) throw plansError;
+    const plans = await planQueries.getActivePlans();
 
     // If no userId provided, return all plans except trial (for anonymous users)
     if (!userId || userId === 'anonymous') {
@@ -1056,22 +999,17 @@ app.get("/api/subscription-plans/available/:userId", async (req, res) => {
     // Check promotional offer eligibility for each plan
     const plansWithEligibility = await Promise.all(plans.map(async (plan) => {
       if (plan.is_promotional && plan.plan_type === 'trial') {
-        // Check if user is eligible for this promotional offer
-        const { data: eligibility, error: eligError } = await supabase.rpc(
-          'check_promo_eligibility',
-          { p_user_id: userId, p_offer_type: 'ritual_de_iniciacion' }
-        );
-
-        if (eligError) {
+        try {
+          const eligibility = await permissionQueries.checkPromoEligibility(userId, 'ritual_de_iniciacion');
+          return {
+            ...plan,
+            is_eligible: eligibility?.is_eligible ?? true,
+            cooldown_ends_at: eligibility?.cooldown_ends_at,
+          };
+        } catch (eligError) {
           console.error(`[Plans] Error checking promo eligibility:`, eligError);
-          return { ...plan, is_eligible: true }; // Default to eligible on error
+          return { ...plan, is_eligible: true };
         }
-
-        return {
-          ...plan,
-          is_eligible: eligibility?.is_eligible ?? true,
-          cooldown_ends_at: eligibility?.cooldown_ends_at
-        };
       }
       return { ...plan, is_eligible: true };
     }));
@@ -1114,16 +1052,7 @@ app.get("/api/user/reading-permissions/:userId", async (req, res) => {
       });
     }
 
-    const { data: permissions, error } = await supabase.rpc(
-      'get_user_reading_permissions',
-      { p_user_id: userId }
-    );
-
-    if (error) {
-      console.error(`[Permissions] Supabase RPC error:`, error);
-      throw error;
-    }
-
+    const permissions = await permissionQueries.getUserReadingPermissions(userId);
     console.log(`[Permissions] Response:`, permissions);
     res.json(permissions || {
       is_premium: false,
@@ -1150,33 +1079,18 @@ app.post("/api/user/record-reading", async (req, res) => {
       return res.status(400).json({ error: "userId es requerido" });
     }
 
-    const { data, error } = await supabase.rpc(
-      'record_user_reading',
-      {
-        p_user_id: userId,
-        p_revealed_future: revealedFuture || false
-      }
-    );
-
-    if (error) {
-      console.error(`[Reading] Supabase RPC error:`, error);
-      throw error;
-    }
-
+    const data = await permissionQueries.recordUserReading(userId, !!revealedFuture);
     console.log(`[Reading] Recording result:`, data);
 
     // Check if this is the user's first reading and complete referral if pending
     if (data?.total_readings === 1) {
       console.log(`[Referral] First reading for user ${userId}, checking for pending referral...`);
       try {
-        const { data: referralResult } = await supabase.rpc('complete_referral_reward', {
-          p_referred_id: userId
-        });
+        const referralResult = await referralQueries.completeReferralReward(userId);
         if (referralResult?.success) {
           console.log(`[Referral] Reward granted to referrer: ${referralResult.reward_type} = ${referralResult.reward_amount}`);
         }
       } catch (refError) {
-        // Don't block the reading response if referral fails
         console.error('[Referral] Auto-complete failed (non-blocking):', refError.message);
       }
     }
@@ -1198,14 +1112,9 @@ app.post("/api/payments/create-order", paymentLimiter, async (req, res) => {
       return res.status(400).json({ error: "planId y userId son requeridos" });
     }
 
-    const { data: plan, error: planError } = await supabase
-      .from('subscription_plans')
-      .select('*')
-      .eq('id', planId)
-      .single();
-
-    if (planError || !plan) {
-      console.error(`[Payment] Plan not found:`, planError);
+    const plan = await planQueries.getPlanById(planId);
+    if (!plan) {
+      console.error(`[Payment] Plan not found: ${planId}`);
       return res.status(404).json({ error: "Plan no encontrado" });
     }
 
@@ -1218,8 +1127,14 @@ app.post("/api/payments/create-order", paymentLimiter, async (req, res) => {
           links: [{ rel: 'approve', href: 'https://sandbox.paypal.com/checkoutnow?token=MOCK_TOKEN' }]
         }
       };
-      const { error: insertError } = await supabase.from('payment_transactions').insert({ user_id: userId, paypal_order_id: mockResponse.result.id, amount: plan.price, status: 'pending', plan_id: planId, transaction_data: mockResponse.result });
-      if (insertError) console.error(`[Payment] Insert error:`, insertError);
+      try {
+        await paymentQueries.insertPaymentTransaction({
+          userId, paypalOrderId: mockResponse.result.id, amount: plan.price,
+          status: 'pending', planId, transactionData: mockResponse.result,
+        });
+      } catch (insertError) {
+        console.error(`[Payment] Insert error:`, insertError);
+      }
       return res.json({ orderId: mockResponse.result.id, approvalUrl: mockResponse.result.links.find(link => link.rel === 'approve')?.href, note: "Mock PayPal response" });
     }
 
@@ -1244,20 +1159,15 @@ app.post("/api/payments/create-order", paymentLimiter, async (req, res) => {
     const response = await ordersController.createOrder({ body: orderRequest, prefer: 'return=representation' });
     console.log(`[Payment] PayPal order created: ${response.result.id}`);
 
-    const { error: insertError } = await supabase.from('payment_transactions').insert({
-      user_id: userId,
-      paypal_order_id: response.result.id,
-      amount: plan.price,
-      status: 'pending',
-      plan_id: planId,
-      transaction_data: response.result
-    });
-
-    if (insertError) {
+    try {
+      await paymentQueries.insertPaymentTransaction({
+        userId, paypalOrderId: response.result.id, amount: plan.price,
+        status: 'pending', planId, transactionData: response.result,
+      });
+      console.log(`[Payment] ✅ Transaction saved to database`);
+    } catch (insertError) {
       console.error(`[Payment] ❌ Insert error:`, insertError);
       // Still return success since PayPal order was created
-    } else {
-      console.log(`[Payment] ✅ Transaction saved to database`);
     }
 
     res.json({ orderId: response.result.id, approvalUrl: response.result.links.find(link => link.rel === 'approve')?.href });
@@ -1280,30 +1190,18 @@ app.post("/api/payments/capture-order", paymentLimiter, async (req, res) => {
     console.log(`[Payment] Capturing order ${orderId} for user ${userId}`);
 
     // 1. Find the pending transaction
-    const { data: transaction, error: txError } = await supabase
-      .from('payment_transactions')
-      .select('*')
-      .eq('paypal_order_id', orderId)
-      .eq('user_id', userId)
-      .eq('status', 'pending')
-      .single();
-
-    if (txError || !transaction) {
-      console.error(`[Payment] Transaction not found:`, txError);
+    const transaction = await paymentQueries.findPendingTransaction(orderId, userId);
+    if (!transaction) {
+      console.error(`[Payment] Transaction not found for order ${orderId}`);
       return res.status(404).json({ error: "Transacción no encontrada o ya procesada" });
     }
 
     console.log(`[Payment] Found transaction:`, transaction.id);
 
     // 1b. Get the plan details
-    const { data: plan, error: planError } = await supabase
-      .from('subscription_plans')
-      .select('*')
-      .eq('id', transaction.plan_id)
-      .single();
-
-    if (planError) {
-      console.error(`[Payment] Plan not found:`, planError);
+    const plan = await planQueries.getPlanById(transaction.plan_id);
+    if (!plan) {
+      console.error(`[Payment] Plan not found: ${transaction.plan_id}`);
     }
 
     let captureId = null;
@@ -1343,17 +1241,9 @@ app.post("/api/payments/capture-order", paymentLimiter, async (req, res) => {
     }
 
     // 3. Update transaction to completed
-    const { error: updateTxError } = await supabase
-      .from('payment_transactions')
-      .update({
-        status: 'completed',
-        paypal_capture_id: captureId,
-        completed_at: new Date().toISOString(),
-        transaction_data: captureData
-      })
-      .eq('id', transaction.id);
-
-    if (updateTxError) {
+    try {
+      await paymentQueries.markTransactionCompleted(transaction.id, captureId, captureData);
+    } catch (updateTxError) {
       console.error(`[Payment] Error updating transaction:`, updateTxError);
       // Don't fail - payment was captured, just log the error
     }
@@ -1370,58 +1260,25 @@ app.post("/api/payments/capture-order", paymentLimiter, async (req, res) => {
     if (plan?.is_promotional && plan?.plan_type === 'trial') {
       console.log(`[Payment] Recording promotional purchase with ${plan.cooldown_days || 14} day cooldown`);
       try {
-        const { data: promoResult, error: promoError } = await supabase.rpc(
-          'record_promo_purchase',
-          {
-            p_user_id: userId,
-            p_offer_type: 'ritual_de_iniciacion',
-            p_cooldown_days: plan.cooldown_days || 14
-          }
-        );
-        if (promoError) {
-          console.error(`[Payment] Error recording promo purchase:`, promoError);
-        } else {
-          console.log(`[Payment] Promo purchase recorded, cooldown ends:`, promoResult?.cooldown_ends_at);
-        }
+        const promoResult = await permissionQueries.recordPromoPurchase(userId, 'ritual_de_iniciacion', plan.cooldown_days || 14);
+        console.log(`[Payment] Promo purchase recorded, cooldown ends:`, promoResult?.cooldown_ends_at);
       } catch (promoErr) {
         console.error(`[Payment] Exception recording promo purchase:`, promoErr);
       }
     }
 
     // 5. Create or update user subscription (upsert)
-    const { data: subscription, error: subError } = await supabase
-      .from('user_subscriptions')
-      .upsert({
-        user_id: userId,
-        plan_id: transaction.plan_id,
-        status: 'active',
-        subscription_start_date: subscriptionStart.toISOString(),
-        subscription_end_date: subscriptionEnd.toISOString(),
-        payment_transaction_id: transaction.id
-      }, {
-        onConflict: 'user_id'
-      })
-      .select()
-      .single();
-
-    if (subError) {
-      console.error(`[Payment] Error creating subscription:`, subError);
-      // Try alternative: check if user_subscriptions uses different conflict handling
-      const { error: insertError } = await supabase
-        .from('user_subscriptions')
-        .insert({
-          user_id: userId,
-          plan_id: transaction.plan_id,
-          status: 'active',
-          subscription_start_date: subscriptionStart.toISOString(),
-          subscription_end_date: subscriptionEnd.toISOString(),
-          payment_transaction_id: transaction.id
-        });
-
-      if (insertError && !insertError.message?.includes('duplicate')) {
-        console.error(`[Payment] Error inserting subscription:`, insertError);
-        return res.status(500).json({ error: "Error al activar la suscripción" });
-      }
+    try {
+      await paymentQueries.upsertSubscription({
+        userId,
+        planId: transaction.plan_id,
+        startsAt: subscriptionStart,
+        endsAt: subscriptionEnd,
+        transactionId: transaction.id,
+      });
+    } catch (subError) {
+      console.error(`[Payment] Error upserting subscription:`, subError);
+      return res.status(500).json({ error: "Error al activar la suscripción" });
     }
 
     console.log(`[Payment] ✅ Payment captured and subscription activated for user ${userId}`);
@@ -1455,15 +1312,7 @@ app.get("/api/user/subscription/:userId", async (req, res) => {
     const { userId } = req.params;
     console.log(`[Subscription] Fetching subscription info for user: ${userId}`);
 
-    const { data, error } = await supabase.rpc('get_user_subscription_info', {
-      p_user_uuid: userId
-    });
-
-    if (error) {
-      console.error(`[Subscription] Supabase RPC error:`, error);
-      throw error;
-    }
-
+    const data = await permissionQueries.getUserSubscriptionInfo(userId);
     console.log(`[Subscription] Response:`, data);
     res.json(data || {
       has_active_subscription: false,
@@ -1501,32 +1350,11 @@ const adminAuth = (req, res, next) => {
 // Get all subscriptions
 app.get("/api/admin/subscriptions", adminAuth, async (req, res) => {
   try {
-    const { data, error } = await supabase
-      .from('user_subscriptions')
-      .select(`
-        *,
-        subscription_plans (name, price, duration_days)
-      `)
-      .order('created_at', { ascending: false });
-
-    if (error) throw error;
-
-    // Get user emails from auth.users
-    const userIds = data.map(s => s.user_id);
-    const { data: users } = await supabase.auth.admin.listUsers();
-
-    const userMap = {};
-    users?.users?.forEach(u => {
-      userMap[u.id] = u.email;
-    });
-
-    const subscriptions = data.map(s => ({
+    const rows = await adminQueries.listAllSubscriptionsWithEmails();
+    const subscriptions = rows.map(s => ({
       ...s,
-      user_email: userMap[s.user_id] || 'Unknown',
-      plan_name: s.subscription_plans?.name,
-      is_active: s.status === 'active' && new Date(s.subscription_end_date) > new Date()
+      is_active: s.status === 'active' && new Date(s.subscription_end_date) > new Date(),
     }));
-
     res.json({ subscriptions });
   } catch (err) {
     console.error("Admin error:", err);
@@ -1537,29 +1365,11 @@ app.get("/api/admin/subscriptions", adminAuth, async (req, res) => {
 // Get all payments
 app.get("/api/admin/payments", adminAuth, async (req, res) => {
   try {
-    const { data, error } = await supabase
-      .from('payment_transactions')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(100);
-
-    if (error) throw error;
-
-    // Get user emails
-    const userIds = [...new Set(data.map(p => p.user_id))];
-    const { data: users } = await supabase.auth.admin.listUsers();
-
-    const userMap = {};
-    users?.users?.forEach(u => {
-      userMap[u.id] = u.email;
-    });
-
-    const payments = data.map(p => ({
+    const rows = await adminQueries.listAllPaymentsWithEmails(100);
+    const payments = rows.map(p => ({
       ...p,
-      user_email: userMap[p.user_id] || 'Unknown',
-      plan_name: p.plan_id ? `Plan #${p.plan_id}` : 'N/A'
+      plan_name: p.plan_id ? `Plan #${p.plan_id}` : 'N/A',
     }));
-
     res.json({ payments });
   } catch (err) {
     console.error("Admin error:", err);
@@ -1570,42 +1380,8 @@ app.get("/api/admin/payments", adminAuth, async (req, res) => {
 // Get stats summary
 app.get("/api/admin/stats", adminAuth, async (req, res) => {
   try {
-    // Total users
-    const { data: users } = await supabase.auth.admin.listUsers();
-    const totalUsers = users?.users?.length || 0;
-
-    // Active subscriptions
-    const { count: activeSubscriptions } = await supabase
-      .from('user_subscriptions')
-      .select('*', { count: 'exact', head: true })
-      .eq('status', 'active')
-      .gt('subscription_end_date', new Date().toISOString());
-
-    // Total revenue
-    const { data: payments } = await supabase
-      .from('payment_transactions')
-      .select('amount')
-      .eq('status', 'completed');
-
-    const totalRevenue = payments?.reduce((sum, p) => sum + (p.amount || 0), 0) || 0;
-
-    // Total chats
-    const { count: totalChats } = await supabase
-      .from('chats')
-      .select('*', { count: 'exact', head: true });
-
-    // Total messages
-    const { count: totalMessages } = await supabase
-      .from('messages')
-      .select('*', { count: 'exact', head: true });
-
-    res.json({
-      totalUsers,
-      activeSubscriptions: activeSubscriptions || 0,
-      totalRevenue,
-      totalChats: totalChats || 0,
-      totalMessages: totalMessages || 0
-    });
+    const stats = await adminQueries.getDashboardStats();
+    res.json(stats);
   } catch (err) {
     console.error("Admin error:", err);
     res.status(500).json({ error: "Error fetching stats" });
@@ -1615,66 +1391,7 @@ app.get("/api/admin/stats", adminAuth, async (req, res) => {
 // Get all users list
 app.get("/api/admin/users", adminAuth, async (req, res) => {
   try {
-    // Get all users from Supabase Auth
-    const { data: authData, error: authError } = await supabase.auth.admin.listUsers();
-
-    if (authError) {
-      console.error("Error listing users:", authError);
-      return res.status(500).json({ error: "Error fetching auth users" });
-    }
-
-    console.log("[Admin] listUsers result:", JSON.stringify(authData, null, 2));
-    const authUsers = authData?.users || [];
-
-    // Get user profiles from database
-    const { data: profiles } = await supabase
-      .from('user_profiles')
-      .select('user_id, display_name, gender, date_of_birth, language, timezone');
-
-    const profileMap = {};
-    profiles?.forEach(p => {
-      profileMap[p.user_id] = p;
-    });
-
-    // Get active subscriptions
-    const { data: subscriptions } = await supabase
-      .from('user_subscriptions')
-      .select('user_id, plan_id, status, subscription_end_date')
-      .eq('status', 'active')
-      .gt('subscription_end_date', new Date().toISOString());
-
-    const subMap = {};
-    subscriptions?.forEach(s => {
-      subMap[s.user_id] = s;
-    });
-
-    // Get chat counts per user
-    const { data: chatCounts } = await supabase
-      .from('chats')
-      .select('user_id');
-
-    const chatCountMap = {};
-    chatCounts?.forEach(c => {
-      chatCountMap[c.user_id] = (chatCountMap[c.user_id] || 0) + 1;
-    });
-
-    // Combine all data
-    const users = authUsers.map(u => ({
-      id: u.id,
-      email: u.email,
-      name: profileMap[u.id]?.display_name || '-',
-      language: profileMap[u.id]?.language || '-',
-      created_at: u.created_at,
-      last_sign_in: u.last_sign_in_at,
-      is_premium: !!subMap[u.id],
-      subscription_end: subMap[u.id]?.subscription_end_date || null,
-      chat_count: chatCountMap[u.id] || 0,
-      provider: u.app_metadata?.provider || 'email'
-    }));
-
-    // Sort by created_at descending (newest first)
-    users.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-
+    const users = await adminQueries.listAllUsersWithDetails();
     console.log(`[Admin] Returning ${users.length} users`);
     res.json({ users });
   } catch (err) {
@@ -1686,19 +1403,12 @@ app.get("/api/admin/users", adminAuth, async (req, res) => {
 // Clean up pending transactions (admin)
 app.delete("/api/admin/pending-transactions", adminAuth, async (req, res) => {
   try {
-    const { data, error } = await supabase
-      .from('payment_transactions')
-      .delete()
-      .eq('status', 'pending')
-      .select();
-
-    if (error) throw error;
-
-    console.log(`[Admin] Deleted ${data?.length || 0} pending transactions`);
+    const rows = await paymentQueries.deletePendingTransactions();
+    console.log(`[Admin] Deleted ${rows.length} pending transactions`);
     res.json({
       success: true,
-      deleted: data?.length || 0,
-      message: `Se eliminaron ${data?.length || 0} transacciones pendientes`
+      deleted: rows.length,
+      message: `Se eliminaron ${rows.length} transacciones pendientes`,
     });
   } catch (err) {
     console.error("Admin error:", err);
@@ -1723,23 +1433,14 @@ app.post("/api/chat/:chatId/share", async (req, res) => {
     console.log(`[Share] Creating share for chat ${chatId} by user ${userId}`);
 
     // 1. Verify ownership of the chat
-    const { data: chat, error: chatError } = await supabase
-      .from('chats')
-      .select('id, title, user_id')
-      .eq('id', chatId)
-      .eq('user_id', userId)
-      .single();
-
-    if (chatError || !chat) {
-      console.error(`[Share] Chat not found or unauthorized:`, chatError);
+    const chat = await chatQueries.getChatOwnedBy(chatId, userId);
+    if (!chat) {
+      console.error(`[Share] Chat not found or unauthorized: ${chatId} for ${userId}`);
       return res.status(404).json({ error: 'Chat no encontrado o no autorizado' });
     }
 
     // 2. Check if share already exists for this chat
-    const { data: existingShare } = await supabase.rpc('get_existing_share', {
-      p_chat_id: chatId
-    });
-
+    const existingShare = await shareQueries.getExistingShare(chatId);
     if (existingShare && existingShare.length > 0) {
       const share = existingShare[0];
       console.log(`[Share] Found existing share: ${share.share_id}`);
@@ -1752,11 +1453,10 @@ app.post("/api/chat/:chatId/share", async (req, res) => {
     }
 
     // 3. Get chat history
-    const { data: messages, error: msgError } = await supabase.rpc('get_chat_history', {
-      p_chat_id: chatId
-    });
-
-    if (msgError) {
+    let messages;
+    try {
+      messages = await messageQueries.getChatHistory(chatId);
+    } catch (msgError) {
       console.error(`[Share] Error fetching chat history:`, msgError);
       return res.status(500).json({ error: 'Error obteniendo historial del chat' });
     }
@@ -1788,18 +1488,16 @@ app.post("/api/chat/:chatId/share", async (req, res) => {
     const shareId = nanoid(10);
 
     // 8. Create share record FIRST (fast response to user)
-    const { data: shareResult, error: insertError } = await supabase.rpc('create_share', {
-      p_share_id: shareId,
-      p_chat_id: chatId,
-      p_user_id: userId,
-      p_title: chat.title || 'Lectura de Tarot',
-      p_question: userQuestion,
-      p_cards: readingMsg.cards,
-      p_interpretation_summary: interpretationSummary,
-      p_preview_image_url: null // Will be updated in background
-    });
-
-    if (insertError) {
+    try {
+      await shareQueries.createShare({
+        shareId, chatId, userId,
+        title: chat.title || 'Lectura de Tarot',
+        question: userQuestion,
+        cards: readingMsg.cards,
+        interpretationSummary,
+        previewImageUrl: null, // Will be updated in background
+      });
+    } catch (insertError) {
       console.error(`[Share] Error creating share:`, insertError);
       return res.status(500).json({ error: 'Error al crear el enlace compartido' });
     }
@@ -1809,35 +1507,25 @@ app.post("/api/chat/:chatId/share", async (req, res) => {
 
     // 9. Auto-close the chat when shared
     try {
-      await supabase.rpc('close_chat', {
-        p_chat_id: chatId,
-        p_user_id: userId
-      });
+      await chatQueries.closeChat(chatId, userId);
       console.log(`[Share] Chat ${chatId} auto-closed after sharing`);
     } catch (closeErr) {
       console.error(`[Share] Warning: Failed to auto-close chat:`, closeErr);
-      // Don't fail the share operation if close fails
     }
 
     // 10. Send response immediately (don't wait for image)
     res.json({
       shareId,
       shareUrl,
-      previewImageUrl: null, // Image generating in background
-      chatClosed: true // Inform frontend that chat is now closed
+      previewImageUrl: null,
+      chatClosed: true,
     });
 
-    // 10. Generate preview image in BACKGROUND (after response sent)
+    // 11. Generate preview image in BACKGROUND (after response sent)
     const frontendUrl = process.env.FRONTEND_URL || 'https://freetarot.fun';
     generateSharePreview(readingMsg.cards, frontendUrl)
-      .then(imageBuffer => uploadToStorage(supabase, imageBuffer, shareId))
-      .then(previewImageUrl => {
-        // Update share record with image URL
-        return supabase
-          .from('shared_chats')
-          .update({ preview_image_url: previewImageUrl })
-          .eq('share_id', shareId);
-      })
+      .then(imageBuffer => uploadShareToR2(imageBuffer, shareId))
+      .then(previewImageUrl => shareQueries.updateSharePreviewUrl(shareId, previewImageUrl))
       .then(() => {
         console.log(`[Share] Background image generated for: ${shareId}`);
       })
@@ -1863,17 +1551,15 @@ app.post("/api/chat/:chatId/close", async (req, res) => {
   try {
     console.log(`[Close] Closing chat ${chatId} for user ${userId}`);
 
-    const { data, error } = await supabase.rpc('close_chat', {
-      p_chat_id: chatId,
-      p_user_id: userId
-    });
-
-    if (error) {
+    let ok;
+    try {
+      ok = await chatQueries.closeChat(chatId, userId);
+    } catch (error) {
       console.error(`[Close] Error closing chat:`, error);
       return res.status(500).json({ error: 'Error al cerrar el chat' });
     }
 
-    if (!data) {
+    if (!ok) {
       return res.status(404).json({ error: 'Chat no encontrado o no autorizado' });
     }
 
@@ -1897,11 +1583,10 @@ app.get("/api/shared/:shareId", async (req, res) => {
   try {
     console.log(`[Share] Fetching shared reading: ${shareId}`);
 
-    const { data, error } = await supabase.rpc('get_shared_reading', {
-      p_share_id: shareId
-    });
-
-    if (error) {
+    let data;
+    try {
+      data = await shareQueries.getSharedReading(shareId);
+    } catch (error) {
       console.error(`[Share] Error fetching share:`, error);
       return res.status(500).json({ error: 'Error obteniendo lectura compartida' });
     }
@@ -1961,9 +1646,7 @@ app.get("/api/chat/:chatId/public-share", async (req, res) => {
 
   try {
     // Check if there's a share for this chat
-    const { data: existingShare } = await supabase.rpc('get_existing_share', {
-      p_chat_id: chatId
-    });
+    const existingShare = await shareQueries.getExistingShare(chatId);
 
     if (existingShare && existingShare.length > 0) {
       const share = existingShare[0];
@@ -1991,43 +1674,29 @@ app.get("/api/referral/code", async (req, res) => {
   if (!userId) return res.status(401).json({ error: 'Unauthorized' });
 
   try {
-    // Try to get existing code
-    let { data: existing } = await supabase
-      .from('referral_codes')
-      .select('code')
-      .eq('user_id', userId)
-      .single();
-
+    const existing = await referralQueries.getReferralCode(userId);
     if (existing) {
-      return res.json({ code: existing.code });
+      return res.json({ code: existing });
     }
 
-    // Create new code using nanoid
     const code = nanoid(10).toUpperCase();
-    const { data, error } = await supabase
-      .from('referral_codes')
-      .insert({ user_id: userId, code })
-      .select('code')
-      .single();
-
-    if (error) {
-      console.error('[Referral] Insert error:', error);
-      // If there was a conflict, try to fetch the existing one
-      const { data: existingAfterConflict } = await supabase
-        .from('referral_codes')
-        .select('code')
-        .eq('user_id', userId)
-        .single();
-
-      if (existingAfterConflict) {
-        return res.json({ code: existingAfterConflict.code });
+    try {
+      const inserted = await referralQueries.insertReferralCode(userId, code);
+      if (inserted) {
+        console.log(`[Referral] Created code ${inserted} for user ${userId}`);
+        return res.json({ code: inserted });
       }
-      throw error;
+    } catch (error) {
+      console.error('[Referral] Insert error:', error);
     }
 
-    console.log(`[Referral] Created code ${data.code} for user ${userId}`);
-    res.json({ code: data.code });
+    // Either conflict or insertion returned null — re-fetch the existing one
+    const existingAfterConflict = await referralQueries.getReferralCode(userId);
+    if (existingAfterConflict) {
+      return res.json({ code: existingAfterConflict });
+    }
 
+    throw new Error('Failed to create or fetch referral code');
   } catch (error) {
     console.error('[Referral] Get code error:', error);
     res.status(500).json({ error: 'Failed to get referral code' });
@@ -2040,13 +1709,8 @@ app.get("/api/referral/stats", async (req, res) => {
   if (!userId) return res.status(401).json({ error: 'Unauthorized' });
 
   try {
-    const { data, error } = await supabase.rpc('get_referral_stats', {
-      p_user_id: userId
-    });
-
-    if (error) throw error;
+    const data = await referralQueries.getReferralStats(userId);
     res.json(data);
-
   } catch (error) {
     console.error('[Referral] Stats error:', error);
     res.status(500).json({ error: 'Failed to get referral stats' });
@@ -2062,16 +1726,9 @@ app.post("/api/referral/register", async (req, res) => {
   }
 
   try {
-    const { data, error } = await supabase.rpc('register_referral', {
-      p_referred_id: userId,
-      p_referral_code: referralCode
-    });
-
-    if (error) throw error;
-
-    console.log(`[Referral] Registered referral: user ${userId} with code ${referralCode}, success: ${data}`);
-    res.json({ success: data });
-
+    const success = await referralQueries.registerReferral(userId, referralCode);
+    console.log(`[Referral] Registered referral: user ${userId} with code ${referralCode}, success: ${success}`);
+    res.json({ success });
   } catch (error) {
     console.error('[Referral] Register error:', error);
     res.status(500).json({ error: 'Failed to register referral' });
@@ -2087,15 +1744,9 @@ app.post("/api/referral/complete", async (req, res) => {
   }
 
   try {
-    const { data, error } = await supabase.rpc('complete_referral_reward', {
-      p_referred_id: userId
-    });
-
-    if (error) throw error;
-
+    const data = await referralQueries.completeReferralReward(userId);
     console.log('[Referral] Completed:', data);
     res.json(data);
-
   } catch (error) {
     console.error('[Referral] Complete error:', error);
     res.status(500).json({ error: 'Failed to complete referral' });
@@ -2108,16 +1759,8 @@ app.get("/api/referral/list", async (req, res) => {
   if (!userId) return res.status(401).json({ error: 'Unauthorized' });
 
   try {
-    const { data, error } = await supabase
-      .from('referrals')
-      .select('id, status, reward_type, reward_amount, created_at, completed_at')
-      .eq('referrer_id', userId)
-      .order('created_at', { ascending: false })
-      .limit(50);
-
-    if (error) throw error;
-    res.json({ referrals: data });
-
+    const referrals = await referralQueries.listReferralsByReferrer(userId, 50);
+    res.json({ referrals });
   } catch (error) {
     console.error('[Referral] List error:', error);
     res.status(500).json({ error: 'Failed to get referrals' });
@@ -2164,24 +1807,19 @@ app.post('/api/facebook/data-deletion', async (req, res) => {
 
     console.log(`[Facebook Data Deletion] Request for Facebook user: ${facebookUserId}`);
 
-    // Find the Supabase user linked to this Facebook account
-    const { data: identity, error: identityError } = await supabase
-      .from('auth.identities')
-      .select('user_id')
-      .eq('provider', 'facebook')
-      .eq('provider_id', facebookUserId)
-      .single();
-
-    if (identityError || !identity) {
+    // Find the user linked to this Facebook account via Better Auth's `account` table
+    const userId = await adminQueries.findUserIdByFacebookAccount(facebookUserId);
+    if (!userId) {
       // User not found — may have already been deleted. Return success per Facebook's spec.
       console.log(`[Facebook Data Deletion] No user found for Facebook ID ${facebookUserId}, returning success`);
     } else {
-      const { error: deleteError } = await supabase.auth.admin.deleteUser(identity.user_id);
-      if (deleteError) {
-        console.error(`[Facebook Data Deletion] Error deleting user ${identity.user_id}:`, deleteError);
+      try {
+        await adminQueries.deleteUserById(userId);
+        console.log(`[Facebook Data Deletion] Successfully deleted user ${userId}`);
+      } catch (deleteError) {
+        console.error(`[Facebook Data Deletion] Error deleting user ${userId}:`, deleteError);
         return res.status(500).json({ error: 'Failed to delete user data' });
       }
-      console.log(`[Facebook Data Deletion] Successfully deleted user ${identity.user_id}`);
     }
 
     const statusUrl = `${process.env.FRONTEND_URL || 'https://freetarot.fun'}/deletion-status?code=${confirmationCode}`;

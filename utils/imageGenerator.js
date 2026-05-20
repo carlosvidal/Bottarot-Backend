@@ -215,40 +215,23 @@ export async function generateSharePreview(cards, frontendUrl = 'https://freetar
   }
 }
 
+import { uploadObject } from '../lib/r2.js';
+
+const SHARE_BUCKET = process.env.R2_SHARE_BUCKET || process.env.R2_BUCKET_NAME;
+
 /**
- * Upload image buffer to Supabase Storage
- * @param {import('@supabase/supabase-js').SupabaseClient} supabase
- * @param {Buffer} imageBuffer
- * @param {string} shareId
- * @returns {Promise<string>} - Public URL of uploaded image
+ * Upload share preview image to Cloudflare R2.
+ * Returns the public URL of the uploaded image.
  */
-export async function uploadToStorage(supabase, imageBuffer, shareId) {
-  const fileName = `${shareId}.jpg`;
-  const bucket = 'share-previews';
-
-  try {
-    const { data, error } = await supabase.storage
-      .from(bucket)
-      .upload(fileName, imageBuffer, {
-        contentType: 'image/jpeg',
-        upsert: true
-      });
-
-    if (error) {
-      console.error('[ImageGen] Storage upload error:', error);
-      throw error;
-    }
-
-    // Get public URL
-    const { data: urlData } = supabase.storage
-      .from(bucket)
-      .getPublicUrl(fileName);
-
-    console.log(`[ImageGen] Uploaded to storage: ${urlData.publicUrl}`);
-    return urlData.publicUrl;
-
-  } catch (error) {
-    console.error('[ImageGen] Error uploading to storage:', error);
-    throw error;
-  }
+export async function uploadShareToR2(imageBuffer, shareId) {
+  if (!SHARE_BUCKET) throw new Error('R2_SHARE_BUCKET (or R2_BUCKET_NAME) env var not set');
+  const key = `share-previews/${shareId}.jpg`;
+  const url = await uploadObject({
+    bucket: SHARE_BUCKET,
+    key,
+    body: imageBuffer,
+    contentType: 'image/jpeg',
+  });
+  console.log(`[ImageGen] Uploaded share preview to R2: ${url}`);
+  return url;
 }
